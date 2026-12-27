@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#2563eb">
+<title>在庫入力</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg">
+<style>
+body{font-family:sans-serif;margin:0 auto;padding:16px;max-width:640px;background:#f4f5f7;color:#111}
+body.in{background:#ecfdf5}body.out{background:#fef2f2}
+input,button{box-sizing:border-box;width:100%;font-size:20px;padding:14px;margin:6px 0;border-radius:10px;border:1px solid #bbb}
+button{display:block;border:0;background:#2563eb;color:#fff;font-weight:bold}
+button:disabled{opacity:.4}
+.in-btn{background:#16a34a}.out-btn{background:#dc2626}.sub{background:#6b7280;font-size:16px}
+.big{font-size:30px;padding:36px 14px;margin:14px 0}
+[hidden]{display:none!important}
+#status{font-size:14px;color:#374151;margin-bottom:6px}
+.msg{font-size:18px;font-weight:bold;white-space:pre-wrap;min-height:1.4em}
+.warn{background:#fee2e2;border-left:6px solid #dc2626;border-radius:8px;padding:10px;margin:6px 0;font-size:18px}
+h3{margin:12px 0 4px;font-size:16px;color:#374151}
+#bar{display:flex;align-items:center;gap:10px}#bar button{width:auto;font-size:18px;background:#4b5563;margin:0}
+#title{font-size:30px;font-weight:bold}body.in #title{color:#15803d}body.out #title{color:#b91c1c}
+#cam{position:relative;overflow:hidden;border-radius:10px}#video{display:block;width:100%}
+#frame{position:absolute;left:5%;width:90%;top:35%;height:30%;box-sizing:border-box;border:3px solid #fff;box-shadow:0 0 0 999px #0006}
+#frame:after{content:"";position:absolute;left:4%;right:4%;top:50%;border-top:3px solid #ef4444}
+.line{background:#fff;border-radius:8px;padding:8px 10px;margin:4px 0;display:flex;justify-content:space-between;gap:8px}
+</style>
+</head>
+<body>
+<div id="status"></div>
+
+<div id="setup" hidden>
+  <h2>最初の設定</h2>
+  <p>GASのウェブアプリのURL(末尾が /exec)と、合言葉を入れてください。</p>
+  <input id="url" placeholder="https://script.google.com/macros/s/…/exec" autocomplete="off">
+  <input id="key" placeholder="合言葉" autocomplete="off">
+  <button id="save">接続する</button>
+  <button id="cancel" class="sub">戻る</button>
+  <div id="smsg" class="msg"></div>
+</div>
+
+<div id="home" hidden>
+  <div id="failed"></div>
+  <div id="low"></div>
+  <button class="big in-btn" id="goIn">成形 (＋)</button>
+  <button class="big out-btn" id="goOut">出荷 (−)</button>
+  <div id="hmsg" class="msg"></div>
+  <button id="clear" class="sub">🗑 履歴を片付ける</button>
+  <button id="config" class="sub">⚙ 設定</button>
+</div>
+
+<div id="work" hidden>
+  <div id="bar"><button id="back">← 戻る</button><div id="title"></div></div>
+  <button id="start">📷 読み取り開始</button>
+  <div id="cam" hidden><video id="video" playsinline muted></video><div id="frame"></div></div>
+  <button id="stop" class="sub" hidden>読み取りを中止</button>
+  <input id="code" placeholder="コード(手入力もOK)" autocomplete="off">
+  <div id="info"></div>
+  <input id="qty" type="number" inputmode="numeric" min="1" step="1" placeholder="数量">
+  <button id="send"></button>
+  <div id="msg" class="msg"></div>
+  <div id="recent"></div>
+</div>
+
+<script>
+(() => {
+const $ = id => document.getElementById(id);
+const LABEL = {in: '成形', out: '出荷'};
+const load = (k, d) => { try { return JSON.parse(localStorage.getItem('zaiko.' + k)) ?? d; } catch { return d; } };
+const store = (k, v) => localStorage.setItem('zaiko.' + k, JSON.stringify(v));
+
+let cfg = load('cfg', null);
+let cache = load('cache', {items: [], recent: {in: [], out: []}, at: null});
+let queue = load('queue', []);   // まだ送れていない登録
+let failed = load('failed', []); // 送ったが断られた登録
+let online = false, problem = '', mode = null;
+
+async function api(body, conf = cfg) {
+  const abort = new AbortController(), timer = setTimeout(() => abort.abort(), 30000);
+  try {
+    // ヘッダーを付けずに送る(GASは事前確認の通信を受け付けないため)
+    const r = await fetch(conf.url, {method: 'POST', body: JSON.stringify({...body, key: conf.key}), signal: abort.signal});
+    return await r.json();
+  } finally { clearTimeout(timer); }
+}
+
+function apply(res) {
+  cache = {items: res.items, recent: res.recent, at: Date.now()};
+  store('cache', cache);
+}
+
+// 未送信分を順番に送ってから、最新の在庫を受け取る(同時には1つだけ動かす)
+let chain = Promise.resolve();
+const results = new Map();
+const sync = () => chain = chain.then(doSync).catch(() => {});
+async function doSync() {
+  if (!cfg) return;
+  try {
+    let fresh = false;
+    while (queue.length) {
+      const item = queue[0];
+      const res = await api({action: 'register', ...item});
+      if (!res.ok && !res.rejected) throw new Error(res.error);
+      queue = queue.filter(q => q.id !== item.id); store('queue', queue);
+      results.set(item.id, res);
+      if (res.ok) { apply(res); fresh = true; }
+      else { failed.push({...item, error: res.error}); store('failed', failed); }
+    }
+    if (!fresh) {
+      const res = await api({action: 'sync'});
+      if (!res.ok) throw new Error(res.error);
+      apply(res);
+    }
+    online = true; problem = '';
+  } catch (e) {
+    online = false;
+    problem = e.name === 'AbortError' || e instanceof TypeError ? '' : e.message;
+  }
+  render();
+}
+
+const find = code => cache.items.find(i => i.code === code);
+const pending = code => queue.filter(q => q.code === code).reduce((a, q) => a + q.qty, 0);
+const stockOf = item => item.stock + pending(item.code);
+
+function add(parent, tag, text, cls) {
+  const e = document.createElement(tag);
+  e.textContent = text; if (cls) e.className = cls;
+  parent.appendChild(e); return e;
+}
+
+function render() {
+  const at = cache.at ? new Date(cache.at).toLocaleTimeString('ja-JP', {hour: '2-digit', minute: '2-digit'}) : null;
+  $('status').textContent = !cfg ? '' :
+    (online ? '🟢 ' + at + ' に更新' : '📴 ' + (problem || 'つながっていません') + (at ? '(表示は ' + at + ' 時点)' : '')) +
+    (queue.length ? ' / 未送信 ' + queue.length + '件' : '');
+
+  const box = $('failed'); box.textContent = '';
+  if (failed.length) {
+    add(box, 'h3', '⚠ 登録できなかったもの(確認してください)');
+    failed.forEach(f => add(box, 'div',
+      new Date(f.time).toLocaleString('ja-JP') + ' ' + LABEL[f.qty > 0 ? 'in' : 'out'] + ' ' + f.code + ' ' + Math.abs(f.qty) + '：' + f.error, 'warn'));
+    add(box, 'button', '確認したので消す', 'sub').onclick = () => { failed = []; store('failed', failed); render(); };
+  }
+
+  const low = $('low'); low.textContent = '';
+  const short = cache.items.filter(i => i.min !== null && stockOf(i) <= i.min)
+    .sort((a, b) => (stockOf(a) - a.min) - (stockOf(b) - b.min));
+  if (short.length) add(low, 'h3', '⚠ 残りが少ない製品: ' + short.length + '件');
+  short.forEach(i => add(low, 'div', (i.name || i.code) + '：残り ' + stockOf(i) + '（下限 ' + i.min + '）', 'warn'));
+
+  if (mode) {
+    const list = $('recent'); list.textContent = '';
+    add(list, 'h3', '最近の' + LABEL[mode] + '(新しい順に5件)');
+    const rows = cache.recent[mode];
+    if (!rows.length) add(list, 'div', 'まだありません', 'line');
+    rows.forEach(r => {
+      const line = add(list, 'div', '', 'line');
+      add(line, 'span', r.time + '　' + r.name);
+      add(line, 'b', (r.qty > 0 ? '+' : '−') + Math.abs(r.qty));
+    });
+    info();
+  }
+}
+
+function info() {
+  const code = $('code').value.trim(), item = find(code);
+  $('info').textContent = !code ? '' :
+    item ? (item.name || item.code) + ' / 現在庫 ' + stockOf(item) :
+    mode === 'out' ? '在庫表にない商品です(出荷できません)' : '新しい商品です(登録すると追加します)';
+}
+
+function page(name) {
+  ['setup', 'home', 'work'].forEach(p => $(p).hidden = p !== name);
+}
+
+// ---- カメラ(Android の Chrome に入っている読み取り機能を使う) ----
+let stream = null, run = 0, timer = null;
+const show = t => $('msg').textContent = t;
+function stopCam() {
+  run++; if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null; $('cam').hidden = $('stop').hidden = true; $('start').hidden = false;
+}
+async function startCam() {
+  clearTimeout(timer); stopCam(); $('code').value = ''; info();
+  if (!('BarcodeDetector' in window)) { show('⚠ この端末・ブラウザはカメラ読み取りに対応していません。コードを手入力してください'); return; }
+  const my = run; $('start').hidden = true; $('stop').hidden = false; show('カメラを起動中…');
+  try {
+    const formats = (await BarcodeDetector.getSupportedFormats())
+      .filter(f => !['qr_code', 'data_matrix', 'aztec', 'pdf417'].includes(f)); // 1次元バーコードだけ
+    const detector = new BarcodeDetector({formats});
+    const st = await navigator.mediaDevices.getUserMedia({audio: false, video: {facingMode: 'environment', width: {ideal: 1920}, height: {ideal: 1080}}});
+    if (my !== run) { st.getTracks().forEach(t => t.stop()); return; }
+    stream = st; const v = $('video'); v.srcObject = st; $('cam').hidden = false; await v.play();
+    show('読みたいバーコードに赤い線を重ねてください');
+    let last = null;
+    while (my === run) {
+      const cx = v.videoWidth / 2, cy = v.videoHeight / 2, m = v.videoHeight * 0.04;
+      // 赤い線の中央に重なっているものだけを選ぶ
+      const hit = (await detector.detect(v)).map(c => ({code: c.rawValue, box: c.boundingBox}))
+        .filter(c => c.box.left <= cx && c.box.right >= cx && c.box.top - m <= cy && c.box.bottom + m >= cy)
+        .sort((a, b) => Math.abs(a.box.y + a.box.height / 2 - cy) - Math.abs(b.box.y + b.box.height / 2 - cy))[0];
+      if (my !== run) return;
+      const code = hit ? hit.code : null;
+      if (code && code === last) { // 2回続けて同じ値なら確定
+        stopCam(); $('code').value = code; navigator.vibrate?.(150);
+        show('読み取りました: ' + code); info(); $('qty').focus(); return;
+      }
+      last = code;
+      await new Promise(r => setTimeout(r, 150));
+    }
+  } catch (e) { if (my === run) { stopCam(); show('⚠ カメラを起動できません。ブラウザでカメラを許可してください\n' + e.name); } }
+}
+
+function enter(m) {
+  mode = m; document.body.className = m; page('work');
+  $('title').textContent = LABEL[m] + '中 ' + (m === 'in' ? '＋' : '−');
+  $('send').textContent = LABEL[m] + 'を登録'; $('send').className = m + '-btn';
+  $('code').value = ''; $('qty').value = ''; show(''); render(); startCam(); sync();
+}
+function home() {
+  clearTimeout(timer); stopCam(); mode = null; document.body.className = '';
+  $('hmsg').textContent = ''; page('home'); render(); sync();
+}
+
+async function send() {
+  const code = $('code').value.trim(), n = Number($('qty').value), item = find(code);
+  if (!code || !Number.isInteger(n) || n <= 0 || n > 1000000) { show('⚠ コードと数量(1〜100万)を入力してください'); return; }
+  if (mode === 'out' && (!item || stockOf(item) < n) &&
+      !confirm(item ? '画面の在庫(' + stockOf(item) + ')より多い数です。送りますか?' : '在庫表にない商品です。送りますか?')) return;
+  const sign = mode === 'in' ? 1 : -1;
+  const req = {id: Date.now().toString(36) + Math.random().toString(36).slice(2, 10), code, qty: n * sign, time: new Date().toISOString()};
+  $('send').disabled = true; clearTimeout(timer); stopCam();
+  queue.push(req); store('queue', queue); // 先に保存するので、途中で電波が切れても消えない
+  $('code').value = ''; $('qty').value = ''; info(); show('送信中…'); render();
+  // 電波が弱くて時間がかかる時は、5秒で次の作業へ進む(送信は裏で続く)
+  await Promise.race([sync(), new Promise(r => setTimeout(r, 5000))]);
+  const res = results.get(req.id), now = find(code);
+  if (res && !res.ok) show('⚠ 登録できませんでした\n' + res.error);
+  else show((res ? '✅ 反映しました ' : '📥 一時保存しました(つながったら自動で送ります) ') + LABEL[sign > 0 ? 'in' : 'out'] + ' ' + (sign > 0 ? '+' : '−') + n +
+    (now ? '\n' + (now.name || now.code) + ' / 現在庫 ' + stockOf(now) : ''));
+  $('send').disabled = false;
+  if (mode) timer = setTimeout(() => { show(''); startCam(); }, 3000);
+}
+
+$('goIn').onclick = () => enter('in');
+$('goOut').onclick = () => enter('out');
+$('back').onclick = home;
+$('start').onclick = startCam;
+$('stop').onclick = () => { stopCam(); show(''); };
+$('code').oninput = info;
+$('send').onclick = send;
+$('config').onclick = () => {
+  $('url').value = cfg.url; $('key').value = cfg.key; $('smsg').textContent = '';
+  $('cancel').hidden = false; page('setup');
+};
+$('cancel').onclick = home;
+$('save').onclick = async () => {
+  const conf = {url: $('url').value.trim(), key: $('key').value.trim()};
+  if (!/^https:\/\/script\.google\.com\/.+\/exec$/.test(conf.url) || !conf.key) {
+    $('smsg').textContent = '⚠ URL(末尾が /exec)と合言葉を確認してください'; return;
+  }
+  $('save').disabled = true; $('smsg').textContent = '接続中…';
+  try {
+    const res = await api({action: 'sync'}, conf);
+    if (!res.ok) throw new Error(res.error);
+    cfg = conf; store('cfg', cfg); apply(res); online = true; problem = ''; home();
+  } catch (e) { $('smsg').textContent = '⚠ 接続できません: ' + e.message; }
+  $('save').disabled = false;
+};
+$('clear').onclick = async () => {
+  if (!confirm('履歴をすべて「履歴_保管」シートに移しますか?\n(在庫数は変わりません)')) return;
+  $('clear').disabled = true;
+  try {
+    const res = await api({action: 'clear'});
+    if (!res.ok) throw new Error(res.error);
+    apply(res); render();
+    $('hmsg').textContent = res.cleared ? '✅ 履歴を' + res.cleared + '件移しました' : '片付ける履歴はありません';
+  } catch (e) { $('hmsg').textContent = '⚠ 片付けできませんでした(電波のある場所でやり直してください)'; }
+  $('clear').disabled = false;
+};
+
+addEventListener('online', sync);
+document.addEventListener('visibilitychange', () => { if (document.hidden) stopCam(); else sync(); });
+setInterval(() => { if (!document.hidden) sync(); }, 30000); // もう1台の登録もここで反映される
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+
+if (cfg) home(); else { $('cancel').hidden = true; page('setup'); }
+})();
+</script>
+</body>
+</html>
